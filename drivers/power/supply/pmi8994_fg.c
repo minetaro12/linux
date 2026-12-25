@@ -34,8 +34,8 @@
 #define BATT_TEMP			0x550
 #define BATT_VOLTAGE_CURRENT		0x5cc
 
-#define BATT_TEMP_JEITA_COLD		100
-#define BATT_TEMP_JEITA_COOL		50
+#define BATT_TEMP_JEITA_COLD		50
+#define BATT_TEMP_JEITA_COOL		100
 #define BATT_TEMP_JEITA_WARM		400
 #define BATT_TEMP_JEITA_HOT		450
 
@@ -63,13 +63,10 @@ struct pmi8994_fg_chip {
 	struct device *dev;
 	unsigned int base;
 	struct regmap *regmap;
-	struct notifier_block nb;
 
 	struct power_supply *batt_psy;
 	struct power_supply *chg_psy;
-	int status;
 	struct mutex lock;
-	struct delayed_work status_changed_work;
 
 	const struct pmi8994_fg_sram_regs *sram_regs;
 	struct wait_queue_head sram_waitq;
@@ -196,7 +193,8 @@ static int pmi8994_fg_sram_request_access(struct pmi8994_fg_chip *chip)
 	bool sram_accessible;
 	int ret;
 
-	cancel_delayed_work_sync(&chip->sram_release_access_work);
+	/* The release worker also takes chip->lock, which we already hold. */
+	cancel_delayed_work(&chip->sram_release_access_work);
 
 	sram_accessible = pmi8994_fg_sram_check_access(chip);
 
@@ -243,7 +241,7 @@ static void pmi8994_fg_sram_release_access(struct pmi8994_fg_chip *chip, bool im
 
 	ret = wait_event_timeout(chip->sram_waitq,
 				 !pmi8994_fg_sram_check_access(chip),
-				 secs_to_jiffies(MEM_IF_TIMEOUT_MS));
+				 msecs_to_jiffies(MEM_IF_TIMEOUT_MS));
 	if (ret <= 0)
 		dev_err(chip->dev, "SRAM release timeout\n");
 }
@@ -303,6 +301,7 @@ static int pmi8994_fg_sram_read(struct pmi8994_fg_chip *chip,
 	ret = pmi8994_fg_sram_request_access(chip);
 	if (ret) {
 		dev_err(chip->dev, "Failed to request SRAM access: %d", ret);
+		pmi8994_fg_sram_release_access(chip, true);
 		return ret;
 	}
 
@@ -324,7 +323,8 @@ static int pmi8994_fg_sram_read(struct pmi8994_fg_chip *chip,
 			goto out;
 		}
 
-		ret = pmi8994_fg_read(chip, rd_data, chip->sram_regs->rd0 + offset, len);
+		ret = pmi8994_fg_read(chip, rd_data, chip->sram_regs->rd0 + offset,
+				      min(len, 4 - offset));
 
 		addr += 4;
 
@@ -362,6 +362,7 @@ static int pmi8994_fg_sram_write(struct pmi8994_fg_chip *chip,
 	ret = pmi8994_fg_sram_request_access(chip);
 	if (ret) {
 		dev_err(chip->dev, "Failed to request SRAM access: %d", ret);
+		pmi8994_fg_sram_release_access(chip, true);
 		return ret;
 	}
 
@@ -548,48 +549,32 @@ static int pmi8994_fg_get_temp_threshold(struct pmi8994_fg_chip *chip,
 	return 0;
 }
 
-/**
- * @brief pmi8994_fg_set_temp_threshold() - Configure temperature thresholds
- *
- * @param chip Pointer to chip
- * @param psp Power supply property of temperature limit
- * @param val Pointer to get value from
- * @return int 0 on success, negative errno on error
- */
-static int pmi8994_fg_set_temp_threshold(struct pmi8994_fg_chip *chip,
-					 enum power_supply_property psp,
-					 int val)
+/* One SRAM word, in hardware order, encoded in degrees C + 30. */
+static int pmi8994_fg_init_jeita(struct pmi8994_fg_chip *chip)
 {
-	u8 temp;
-	int offset;
+	u8 thresholds[] = {
+		BATT_TEMP_JEITA_COOL / 10 + 30,
+		BATT_TEMP_JEITA_WARM / 10 + 30,
+		BATT_TEMP_JEITA_COLD / 10 + 30,
+		BATT_TEMP_JEITA_HOT / 10 + 30,
+	};
+	u8 actual[sizeof(thresholds)];
 	int ret;
 
-	switch (psp) {
-	case POWER_SUPPLY_PROP_TEMP_MIN:
-		offset = 0;
-		break;
-	case POWER_SUPPLY_PROP_TEMP_MAX:
-		offset = 1;
-		break;
-	case POWER_SUPPLY_PROP_TEMP_ALERT_MIN:
-		offset = 2;
-		break;
-	case POWER_SUPPLY_PROP_TEMP_ALERT_MAX:
-		offset = 3;
-		break;
-	default:
-		return -EINVAL;
-	}
+	guard(mutex)(&chip->lock);
+	/* Rome's stock soft cold threshold is higher than the default. */
+	if (of_machine_is_compatible("sharp,rome"))
+		thresholds[0] = 15 + 30;
 
-	temp = val / 10 + 30;
-
-	ret = pmi8994_fg_sram_write(chip, &temp, TEMP_THRESHOLD, 1, offset);
-	if (ret < 0) {
-		dev_err(chip->dev, "Failed to write JEITA property %d level: %d\n", psp, ret);
+	ret = pmi8994_fg_sram_write(chip, thresholds, TEMP_THRESHOLD, sizeof(thresholds), 0);
+	if (ret)
 		return ret;
-	}
 
-	return 0;
+	ret = pmi8994_fg_sram_read(chip, actual, TEMP_THRESHOLD, sizeof(actual), 0);
+	if (ret)
+		return ret;
+
+	return memcmp(actual, thresholds, sizeof(actual)) ? -EIO : 0;
 }
 
 /************************
@@ -625,39 +610,43 @@ static int pmi8994_fg_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		/* Get status from charger if available */
-		if (chip->chg_psy && chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
-			val->intval = chip->status;
-		} else {
-			/*
-			 * Fall back to capacity and current-based
-			 * status checking
-			 */
-			ret = pmi8994_fg_get_capacity(chip, &temp);
-			if (ret) {
-				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
-				break;
-			}
-			if (temp == 100) {
-				val->intval = POWER_SUPPLY_STATUS_FULL;
-				break;
-			}
+		if (chip->chg_psy &&
+		    !power_supply_get_property(chip->chg_psy, psp, val) &&
+		    val->intval != POWER_SUPPLY_STATUS_UNKNOWN)
+			break;
 
-			ret = pmi8994_fg_get_current(chip, &temp);
-			if (ret) {
-				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
-				break;
-			}
-			if (temp < 0)
-				val->intval = POWER_SUPPLY_STATUS_CHARGING;
-			else if (temp > 0)
-				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-			else
-				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		/*
+		 * Fall back to capacity and current-based
+		 * status checking
+		 */
+		ret = pmi8994_fg_get_capacity(chip, &temp);
+		if (ret) {
+			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+			break;
 		}
+		if (temp == 100) {
+			val->intval = POWER_SUPPLY_STATUS_FULL;
+			break;
+		}
+
+		ret = pmi8994_fg_get_current(chip, &temp);
+		if (ret) {
+			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+			break;
+		}
+		if (temp < 0)
+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		else if (temp > 0)
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		else
+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
-		/* Get property from charger */
-		ret = power_supply_get_property(chip->chg_psy, psp, val);
+		/* Get property from charger if available */
+		if (chip->chg_psy)
+			ret = power_supply_get_property(chip->chg_psy, psp, val);
+		else
+			val->intval = POWER_SUPPLY_HEALTH_UNKNOWN;
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
@@ -696,7 +685,7 @@ static void pmi8994_fg_external_power_changed(struct power_supply *psy)
 	struct pmi8994_fg_chip *chip = power_supply_get_drvdata(psy);
 
 	dev_dbg(chip->dev, "External power changed\n");
-	power_supply_changed(chip->batt_psy);
+	power_supply_changed(psy);
 }
 
 static const struct power_supply_desc batt_psy_desc = {
@@ -824,48 +813,6 @@ static irqreturn_t pmi8994_fg_handle_mem_avail(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void pmi8994_fg_status_changed_worker(struct work_struct *work)
-{
-	struct pmi8994_fg_chip *chip = container_of(work, struct pmi8994_fg_chip,
-						status_changed_work.work);
-
-	power_supply_changed(chip->batt_psy);
-}
-
-static int pmi8994_fg_notifier_call(struct notifier_block *nb, unsigned long val, void *v)
-{
-	struct pmi8994_fg_chip *chip = container_of(nb, struct pmi8994_fg_chip, nb);
-	struct power_supply *psy = v;
-	union power_supply_propval propval;
-	int ret;
-
-	if (psy == chip->chg_psy) {
-		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_STATUS, &propval);
-		if (ret)
-			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
-
-		chip->status = propval.intval;
-
-		power_supply_changed(chip->batt_psy);
-
-		if (chip->status == POWER_SUPPLY_STATUS_UNKNOWN) {
-			/*
-			 * REVISIT: Find better solution or remove current-based
-			 * status checking once checking is properly implemented
-			 * in charger drivers
-
-			 * Sometimes it take a while for current to stabilize,
-			 * so signal property change again later to make sure
-			 * current-based status is properly detected.
-			 */
-			cancel_delayed_work_sync(&chip->status_changed_work);
-			schedule_delayed_work(&chip->status_changed_work, msecs_to_jiffies(1000));
-		}
-	}
-
-	return NOTIFY_OK;
-}
-
 static const struct pmi8994_fg_sram_regs sram_regs_rev1 = {
 	.cfg = 0x440,
 	.ctl = 0x441,
@@ -894,8 +841,7 @@ static void pmi8994_fg_cleanup(void *data)
 {
 	struct pmi8994_fg_chip *chip = data;
 
-	disable_delayed_work_sync(&chip->sram_release_access_work);
-	disable_delayed_work_sync(&chip->status_changed_work);
+	flush_delayed_work(&chip->sram_release_access_work);
 	destroy_workqueue(chip->sram_wq);
 }
 
@@ -917,14 +863,20 @@ static int pmi8994_fg_probe(struct platform_device *pdev)
 	data = of_device_get_match_data(&pdev->dev);
 
 	chip->dev = &pdev->dev;
-	chip->nb.notifier_call = pmi8994_fg_notifier_call;
 	chip->sram_regs = data->sram_regs;
 	mutex_init(&chip->lock);
 	init_waitqueue_head(&chip->sram_waitq);
 	INIT_DELAYED_WORK(&chip->sram_release_access_work,
 			pmi8994_fg_sram_release_access_worker);
-	INIT_DELAYED_WORK(&chip->status_changed_work,
-			pmi8994_fg_status_changed_worker);
+
+	/* Defer before any IMA/DMA writes when the charger module is absent. */
+	if (device_property_present(chip->dev, "power-supplies")) {
+		chip->chg_psy = devm_power_supply_get_by_reference(chip->dev, "power-supplies");
+		if (IS_ERR(chip->chg_psy))
+			return PTR_ERR(chip->chg_psy);
+		if (!chip->chg_psy)
+			return -EPROBE_DEFER;
+	}
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap) {
@@ -981,29 +933,6 @@ static int pmi8994_fg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* Get charger power supply */
-	chip->chg_psy = devm_power_supply_get_by_reference(chip->dev, "power-supplies");
-	ret = PTR_ERR_OR_ZERO(chip->chg_psy);
-	if (ret) {
-		if (ret == -EPROBE_DEFER)
-			return ret;
-
-		dev_err(chip->dev, "Failed to get charger supply: %d\n", ret);
-		chip->chg_psy = NULL;
-	}
-
-	supply_config.drv_data = chip;
-	supply_config.fwnode = dev_fwnode(&pdev->dev);
-
-	chip->batt_psy = devm_power_supply_register(chip->dev, &batt_psy_desc, &supply_config);
-	if (IS_ERR(chip->batt_psy)) {
-		if (PTR_ERR(chip->batt_psy) != -EPROBE_DEFER)
-			dev_err(&pdev->dev, "Failed to register battery\n");
-		return PTR_ERR(chip->batt_psy);
-	}
-
-	platform_set_drvdata(pdev, chip);
-
 	/* Initialize SRAM */
 	irq = of_irq_get_byname(pdev->dev.of_node, "mem-avail");
 	if (irq < 0) {
@@ -1020,42 +949,21 @@ static int pmi8994_fg_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* Set default temperature thresholds */
-	ret = pmi8994_fg_set_temp_threshold(chip,
-					    POWER_SUPPLY_PROP_TEMP_MIN,
-					    BATT_TEMP_JEITA_COLD);
-	if (ret) {
-		dev_err(chip->dev,
-			"Failed to set cold threshold: %d\n", ret);
-		return ret;
+	ret = pmi8994_fg_init_jeita(chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret, "Cannot verify JEITA thresholds\n");
+
+	supply_config.drv_data = chip;
+	supply_config.fwnode = dev_fwnode(&pdev->dev);
+
+	chip->batt_psy = devm_power_supply_register(chip->dev, &batt_psy_desc, &supply_config);
+	if (IS_ERR(chip->batt_psy)) {
+		if (PTR_ERR(chip->batt_psy) != -EPROBE_DEFER)
+			dev_err(&pdev->dev, "Failed to register battery\n");
+		return PTR_ERR(chip->batt_psy);
 	}
 
-	ret = pmi8994_fg_set_temp_threshold(chip,
-					    POWER_SUPPLY_PROP_TEMP_MAX,
-					    BATT_TEMP_JEITA_WARM);
-	if (ret) {
-		dev_err(chip->dev,
-			"Failed to set warm threshold: %d\n", ret);
-		return ret;
-	}
-
-	ret = pmi8994_fg_set_temp_threshold(chip,
-					    POWER_SUPPLY_PROP_TEMP_ALERT_MIN,
-					    BATT_TEMP_JEITA_COOL);
-	if (ret) {
-		dev_err(chip->dev,
-			"Failed to set cool threshold: %d\n", ret);
-		return ret;
-	}
-
-	ret = pmi8994_fg_set_temp_threshold(chip,
-					    POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
-					    BATT_TEMP_JEITA_HOT);
-	if (ret) {
-		dev_err(chip->dev,
-			"Failed to set hot threshold: %d\n", ret);
-		return ret;
-	}
+	platform_set_drvdata(pdev, chip);
 
 	/* Get soc-delta IRQ */
 	irq = of_irq_get_byname(pdev->dev.of_node, "soc-delta");
@@ -1073,16 +981,18 @@ static int pmi8994_fg_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	if (chip->chg_psy) {
-		ret = power_supply_reg_notifier(&chip->nb);
-		if (ret) {
-			dev_err(chip->dev,
-				"Failed to register notifier: %d\n", ret);
-			return ret;
-		}
-	}
-
 	return 0;
+}
+
+static void pmi8994_fg_remove(struct platform_device *pdev)
+{
+	struct pmi8994_fg_chip *chip = platform_get_drvdata(pdev);
+	union power_supply_propval val = {
+		.intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE,
+	};
+
+	if (chip->chg_psy && of_machine_is_compatible("sharp,rome"))
+		power_supply_set_property(chip->chg_psy, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &val);
 }
 
 static int pmi8994_fg_suspend(struct device *dev)
@@ -1118,6 +1028,7 @@ MODULE_DEVICE_TABLE(of, fg_match_id_table);
 
 static struct platform_driver pmi8994_fg_driver = {
 	.probe = pmi8994_fg_probe,
+	.remove = pmi8994_fg_remove,
 	.driver = {
 		.name = "qcom-pmi8994-fg",
 		.of_match_table = fg_match_id_table,

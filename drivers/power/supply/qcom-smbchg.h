@@ -83,6 +83,8 @@
 #define FCC_MASK			GENMASK(4, 0)
 
 /* CHGR_RT_STS bits */
+#define CHG_ERROR_BIT			BIT(0)
+#define CHG_PRE_SFT_BIT			BIT(2)
 #define CHG_INHIBIT_BIT			BIT(1)
 #define CHG_COMP_SFT_BIT		BIT(3)
 #define BAT_TCC_REACHED_BIT		BIT(7)
@@ -92,6 +94,11 @@
 
 /* CHGR_TCC_CFG bits */
 #define CHG_ITERM_MASK			GENMASK(2, 0)
+
+/* CHGR_CCMP_CFG and CHGR_SFT_CFG */
+#define JEITA_HARD_LIMIT_DISABLE	BIT(5)
+#define SFT_TIMER_DISABLE_MASK		GENMASK(5, 4)
+#define PRECHG_TIMEOUT_MASK		GENMASK(1, 0)
 
 /* CHGR_CHGR_CFG1 bits */
 #define RECHG_THRESHOLD_SRC_BIT		BIT(1)
@@ -127,14 +134,24 @@
 #define AICL_STS_BIT			BIT(5)
 #define AICL_SUSP_BIT			BIT(6)
 
+/* USB_CHGPTH_ICL_STS_2 bits */
+#define USBIN_SUSPEND_STS_BIT		BIT(3)
+#define USBIN_ACTIVE_PWR_SRC_BIT	BIT(1)
+#define DCIN_ACTIVE_PWR_SRC_BIT		BIT(0)
+
 /* USB_CHGPTH_CFG bits */
 #define USB51AC_CTRL			BIT(1)
 #define USB51_COMMAND_POL		BIT(2)
 #define CFG_USB3P0_SEL_BIT		BIT(7)
 
 /* USB_CHGPTH_RT_STS bits */
+#define USBIN_UV_BIT			BIT(0)
 #define USBIN_OV_BIT			BIT(1)
 #define USBIN_SRC_DET_BIT		BIT(2)
+
+/* MISC_RT_STS bits */
+#define TEMP_SHUTDOWN_BIT		BIT(1)
+#define WDOG_TIMEOUT_BIT		BIT(2)
 
 /* USB_CHGPTH_RID_STS bits */
 #define RID_MASK			GENMASK(3, 0)
@@ -247,13 +264,15 @@ struct smbchg_chip {
 
 	struct extcon_dev *edev;
 
+	bool rome;
+	bool ready;
 	spinlock_t sec_access_lock;
 	struct delayed_work otg_reset_work;
 	struct delayed_work detect_work;
 	struct usb_role_switch *role_sw;
 	enum usb_role last_role;
 	u16 role_sw_timeout;
-	/* prevent races with reset work */
+	/* Serialize OTG reset or, on peripheral-only Rome, charge control. */
 	struct mutex otg_lock;
 
 	const struct smbchg_data *data;
@@ -322,6 +341,11 @@ static const int smbchg_fv_table[] = {
 	4460000,
 	4480000,
 	4500000
+};
+
+/* PMI8950 CHGR_TCC_CFG codes are not in ascending current order. */
+static const int smbchg_iterm_table_pmi8950[] = {
+	300000, 50000, 100000, 150000, 200000, 250000, 500000, 600000
 };
 
 static const int smbchg_iterm_table_pmi8994[] = {
@@ -417,8 +441,8 @@ static const int smbchg_ilim_table_pmi8996[] = {
 };
 
 static const struct smbchg_data smbchg_pmi8950_data = {
-	.iterm_table = smbchg_iterm_table_pmi8994,
-	.iterm_table_len = ARRAY_SIZE(smbchg_iterm_table_pmi8994),
+	.iterm_table = smbchg_iterm_table_pmi8950,
+	.iterm_table_len = ARRAY_SIZE(smbchg_iterm_table_pmi8950),
 	.ilim_table = smbchg_ilim_table_pmi8994,
 	.ilim_table_len = ARRAY_SIZE(smbchg_ilim_table_pmi8994),
 

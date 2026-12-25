@@ -24,7 +24,6 @@
 #include <linux/reboot.h>
 #include <linux/regulator/driver.h>
 #include <linux/usb/role.h>
-#include <linux/util_macros.h>
 #include <linux/workqueue.h>
 #include <soc/qcom/pmic-sec-write.h>
 
@@ -567,12 +566,19 @@ static int smbchg_charging_get_iterm(struct smbchg_chip *chip)
 static int smbchg_charging_set_iterm(struct smbchg_chip *chip, int current_ua)
 {
 	size_t iterm_count = chip->data->iterm_table_len;
-	unsigned int iterm_index;
+	unsigned int i, iterm_index = 0;
 	int iterm;
 	int ret;
 
-	iterm_index =
-		find_closest(current_ua, chip->data->iterm_table, iterm_count);
+	if (current_ua <= 0)
+		return -EINVAL;
+
+	/* Scan in register order, including the non-monotonic PMI8950 table. */
+	for (i = 1; i < iterm_count; i++) {
+		if (abs(chip->data->iterm_table[i] - current_ua) <
+		    abs(chip->data->iterm_table[iterm_index] - current_ua))
+			iterm_index = i;
+	}
 
 	ret = qcom_pmic_sec_masked_write(chip->regmap,
 					 chip->base + SMBCHG_CHGR_TCC_CFG,
@@ -1116,14 +1122,13 @@ static irqreturn_t smbchg_handle_aicl_done(int irq, void *data)
 {
 	struct smbchg_chip *chip = data;
 	int ilim;
-	int ret;
 
 	dev_dbg(chip->dev, "AICL done");
 
 	ilim = smbchg_usb_get_ilim(chip);
 	if (ilim < 0)
 		dev_warn(chip->dev, "Failed to read AICL result: %pe\n",
-			 ERR_PTR(ret));
+			 ERR_PTR(ilim));
 	else
 		dev_dbg(chip->dev, "AICL result: %uuA", ilim);
 
@@ -1137,6 +1142,11 @@ static irqreturn_t smbchg_handle_temp_shutdown(int irq, void *data)
 	struct smbchg_chip *chip = data;
 
 	hw_protection_trigger("Charger thermal emergency", 100);
+
+	if (chip->rome) {
+		guard(mutex)(&chip->otg_lock);
+		chip->ready = false;
+	}
 
 	smbchg_charging_enable(chip, false);
 	smbchg_usb_enable(chip, false);
@@ -1240,6 +1250,8 @@ static int smbchg_get_health(struct smbchg_chip *chip)
 		return POWER_SUPPLY_HEALTH_UNKNOWN;
 	}
 
+	if (value & BAT_OV_BIT)
+		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 	if (value & HOT_BAT_HARD_BIT)
 		return POWER_SUPPLY_HEALTH_OVERHEAT;
 	else if (value & HOT_BAT_SOFT_BIT)
@@ -1266,6 +1278,14 @@ static int smbchg_get_status(struct smbchg_chip *chip)
 	/* TODO: Check if DC charge path is present once supported */
 	if (!smbchg_usb_is_present(chip))
 		return POWER_SUPPLY_STATUS_DISCHARGING;
+
+	if (chip->rome) {
+		ret = regmap_read(chip->regmap, chip->base + SMBCHG_BAT_IF_CMD_CHG, &value);
+		if (ret)
+			return POWER_SUPPLY_STATUS_UNKNOWN;
+		if (value & CHG_EN_BIT)
+			return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	}
 
 	ret = regmap_read(chip->regmap, chip->base + SMBCHG_CHGR_RT_STS,
 			  &value);
@@ -1304,6 +1324,246 @@ static int smbchg_get_status(struct smbchg_chip *chip)
 	}
 }
 
+static int smbchg_set_battery_limits(struct smbchg_chip *chip)
+{
+	int ret;
+
+	/* Set termination current */
+	if (chip->batt_info->charge_term_current_ua != -EINVAL) {
+		ret = smbchg_charging_set_iterm(
+			chip, chip->batt_info->charge_term_current_ua);
+		if (ret < 0) {
+			dev_err(chip->dev,
+				"Failed to set termination current: %pe\n",
+				ERR_PTR(ret));
+			return ret;
+		}
+	}
+
+	/* Set constant charge current limit */
+	ret = smbchg_charging_set_ilim(
+		chip, chip->batt_info->constant_charge_current_max_ua);
+	if (ret < 0) {
+		dev_err(chip->dev,
+			"Failed to set constant charge current limit: %pe\n",
+			ERR_PTR(ret));
+		return ret;
+	}
+
+	/* Set float voltage */
+	ret = smbchg_charging_set_vfloat(
+		chip, chip->batt_info->voltage_max_design_uv);
+	if (ret < 0) {
+		dev_err(chip->dev, "Failed to set float voltage: %pe\n",
+			ERR_PTR(ret));
+		return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * The Rome USB gadget is the console. Keep it independent of charger
+ * detection and never start charging on probe, USB insertion or resume.
+ * The fuel gauge is a consumer and can only probe after us.
+ */
+static int smbchg_check_bits(struct smbchg_chip *chip, u16 reg, u8 mask, u8 expected)
+{
+	unsigned int value;
+	int ret;
+
+	ret = regmap_read(chip->regmap, chip->base + reg, &value);
+	if (ret)
+		return ret;
+	if ((value & mask) != expected) {
+		dev_err(chip->dev, "Unexpected value %#x at %#x (mask %#x, expected %#x)\n",
+			value, chip->base + reg, mask, expected);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int smbchg_rome_stop(struct smbchg_chip *chip)
+{
+	int ret;
+
+	ret = smbchg_charging_enable(chip, false);
+	if (!ret)
+		ret = smbchg_check_bits(chip, SMBCHG_BAT_IF_CMD_CHG, CHG_EN_BIT, CHG_EN_BIT);
+	if (!ret && chip->ready)
+		ret = smbchg_check_bits(chip, SMBCHG_CHGR_CHGR_CFG2,
+					CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT, CHG_EN_POLARITY_BIT);
+	if (ret) {
+		dev_err(chip->dev, "Charge inhibit unconfirmed, suspending USB input\n");
+		smbchg_usb_enable(chip, false);
+	}
+
+	return ret;
+}
+
+struct smbchg_rome_field {
+	u16 reg;
+	u8 mask;
+	u8 value;
+};
+
+static int smbchg_rome_configure(struct smbchg_chip *chip, bool init)
+{
+	static const struct smbchg_rome_field settings[] = {
+		{ SMBCHG_CHGR_CHGR_CFG2, CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT |
+		  P2F_CHG_TRAN_BIT | I_TERM_BIT | AUTO_RECHG_BIT | CHARGER_INHIBIT_BIT,
+		  CHG_EN_POLARITY_BIT | AUTO_RCHG_DIS | CHG_INHIBIT_EN },
+		/* Use TCC_CFG directly. This FG driver does not program FG_CHG_ITERM. */
+		{ SMBCHG_CHGR_CHGR_CFG1, TERM_I_SRC_BIT | RECHG_THRESHOLD_SRC_BIT,
+		  TERM_SRC_ANA | RCHG_SRC_ANA },
+		{ SMBCHG_CHGR_CCMP_CFG, JEITA_HARD_LIMIT_DISABLE, 0 },
+		/* Enable both timers, 24 min precharge, retain any shorter fast timeout. */
+		{ SMBCHG_CHGR_SFT_CFG, SFT_TIMER_DISABLE_MASK | PRECHG_TIMEOUT_MASK, 0 },
+		/* USB 2.0 limited mode, 500 mA maximum. No high-current AICL override. */
+		{ SMBCHG_USB_CHGPTH_CFG, CFG_USB3P0_SEL_BIT | USB51AC_CTRL | USB51_COMMAND_POL,
+		  USB_2P0_SEL | USB51_COMMAND_CONTROL | USB51AC_COMMAND1_500 },
+	};
+	int i, ret;
+
+	if (init) {
+		/* Preload active-low inhibit before switching from pin to command. */
+		ret = smbchg_check_bits(chip, SMBCHG_CHGR_CHGR_CFG2,
+					CHG_EN_POLARITY_BIT, CHG_EN_POLARITY_BIT);
+		if (ret)
+			return ret;
+		ret = smbchg_rome_stop(chip);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(settings); i++) {
+		if (init) {
+			ret = qcom_pmic_sec_masked_write(chip->regmap, chip->base + settings[i].reg,
+							 settings[i].mask, settings[i].value);
+			if (ret)
+				return ret;
+		}
+		ret = smbchg_check_bits(chip, settings[i].reg, settings[i].mask,
+					settings[i].value);
+		if (ret)
+			return ret;
+	}
+
+	if (!init)
+		return 0;
+
+	if (chip->batt_info->voltage_max_design_uv != 4350000 ||
+	    chip->batt_info->constant_charge_current_max_ua != 1000000 ||
+	    chip->batt_info->charge_term_current_ua != 100000)
+		return -EINVAL;
+
+	ret = regmap_update_bits(chip->regmap, chip->base + SMBCHG_USB_CHGPTH_CMD_IL,
+				 USBIN_MODE_HC_BIT | ICL_OVERRIDE_BIT | USB51_MODE_BIT,
+				 USB51_MODE_BIT);
+	if (ret)
+		return ret;
+
+	return smbchg_set_battery_limits(chip);
+}
+
+static int smbchg_rome_check_battery(void)
+{
+	struct power_supply *fg;
+	union power_supply_propval val;
+	int ret;
+
+	fg = power_supply_get_by_name("qcom-battery");
+	if (!fg)
+		return -ENODEV;
+
+	/* Do not race FG probe or its remove callback, which inhibits charge. */
+	if (!device_trylock(fg->dev.parent)) {
+		ret = -EBUSY;
+		goto put;
+	}
+	if (!device_is_bound(fg->dev.parent) || fg->removing) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	ret = power_supply_get_property(fg, POWER_SUPPLY_PROP_TEMP, &val);
+	if (!ret && (val.intval < 150 || val.intval >= 400))
+		ret = -ERANGE;
+	if (!ret) {
+		ret = power_supply_get_property(fg, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
+		if (!ret && (val.intval <= 3350000 || val.intval >= 4350000))
+			ret = -ERANGE;
+	}
+unlock:
+	device_unlock(fg->dev.parent);
+put:
+	power_supply_put(fg);
+
+	return ret;
+}
+
+static int smbchg_rome_start(struct smbchg_chip *chip)
+{
+	static const struct smbchg_rome_field checks[] = {
+		/* Verify the PMI8950 codes independently of the conversion tables. */
+		{ SMBCHG_CHGR_FV_CFG, FV_MASK, 0x2b },
+		{ SMBCHG_CHGR_FCC_CFG, FCC_MASK, 0x0b },
+		{ SMBCHG_CHGR_TCC_CFG, CHG_ITERM_MASK, 0x02 },
+		{ SMBCHG_MISC_IDEV_STS, GENMASK(7, 4), USB_TYPE_SDP_BIT },
+		{ SMBCHG_USB_CHGPTH_RT_STS, USBIN_SRC_DET_BIT | USBIN_OV_BIT | USBIN_UV_BIT,
+		  USBIN_SRC_DET_BIT },
+		{ SMBCHG_USB_CHGPTH_ICL_STS_2, USBIN_SUSPEND_STS_BIT | USBIN_ACTIVE_PWR_SRC_BIT |
+		  DCIN_ACTIVE_PWR_SRC_BIT, USBIN_ACTIVE_PWR_SRC_BIT },
+		{ SMBCHG_USB_CHGPTH_INPUT_STS, USBIN_9V | USBIN_UNREG | USBIN_LV, USBIN_LV },
+		{ SMBCHG_USB_CHGPTH_CMD_IL, USBIN_SUSPEND_BIT | USBIN_MODE_HC_BIT |
+		  ICL_OVERRIDE_BIT | USB51_MODE_BIT, USB51_MODE_BIT },
+		{ SMBCHG_BAT_IF_CMD_CHG, OTG_EN_BIT | CHG_EN_BIT, CHG_EN_BIT },
+		{ SMBCHG_BAT_IF_RT_STS, 0xff, 0 },
+		{ SMBCHG_MISC_RT_STS, TEMP_SHUTDOWN_BIT | WDOG_TIMEOUT_BIT, 0 },
+		{ SMBCHG_CHGR_RT_STS, CHG_ERROR_BIT | CHG_PRE_SFT_BIT | CHG_COMP_SFT_BIT, 0 },
+	};
+	unsigned int cmd;
+	int i, ret;
+
+	/* Repeated requests must not hold up a stop IRQ waiting for FG SRAM. */
+	ret = regmap_read(chip->regmap, chip->base + SMBCHG_BAT_IF_CMD_CHG, &cmd);
+	if (ret)
+		return ret;
+	if (!(cmd & CHG_EN_BIT))
+		return -EALREADY;
+
+	ret = smbchg_rome_check_battery();
+	if (ret)
+		return ret;
+
+	ret = smbchg_rome_configure(chip, false);
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(checks); i++) {
+		ret = smbchg_check_bits(chip, checks[i].reg, checks[i].mask, checks[i].value);
+		if (ret)
+			return ret;
+	}
+
+	ret = smbchg_charging_enable(chip, true);
+	if (ret)
+		return ret;
+
+	return smbchg_check_bits(chip, SMBCHG_BAT_IF_CMD_CHG, CHG_EN_BIT, 0);
+}
+
+static irqreturn_t smbchg_rome_fault(int irq, void *data)
+{
+	struct smbchg_chip *chip = data;
+
+	guard(mutex)(&chip->otg_lock);
+	dev_warn(chip->dev, "Inhibiting charge on IRQ %d\n", irq);
+	smbchg_rome_stop(chip);
+	power_supply_changed(chip->usb_psy);
+
+	return IRQ_HANDLED;
+}
+
 static int smbchg_get_property(struct power_supply *psy,
 			       enum power_supply_property psp,
 			       union power_supply_propval *val)
@@ -1315,6 +1575,16 @@ static int smbchg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = smbchg_get_status(chip);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR: {
+		unsigned int cmd;
+
+		ret = regmap_read(chip->regmap, chip->base + SMBCHG_BAT_IF_CMD_CHG, &cmd);
+		if (ret)
+			return ret;
+		val->intval = cmd & CHG_EN_BIT ? POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+			      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		break;
+	}
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		val->intval = smbchg_get_charge_type(chip);
 		break;
@@ -1335,12 +1605,12 @@ static int smbchg_get_property(struct power_supply *psy,
 		if (!chip->batt_info) {
 			struct power_supply_battery_info *batt_info;
 
-			ret = power_supply_get_battery_info(chip->usb_psy, &batt_info);
+			ret = power_supply_get_battery_info(psy, &batt_info);
 			if (ret)
 				return ret;
 
 			val->intval = batt_info->constant_charge_current_max_ua;
-			power_supply_put_battery_info(chip->usb_psy, batt_info);
+			power_supply_put_battery_info(psy, batt_info);
 		} else {
 			val->intval = chip->batt_info->constant_charge_current_max_ua;
 		}
@@ -1375,6 +1645,25 @@ static int smbchg_set_property(struct power_supply *psy,
 	struct smbchg_chip *chip = power_supply_get_drvdata(psy);
 	int ret;
 
+	if (chip->rome) {
+		guard(mutex)(&chip->otg_lock);
+		if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+			return -EINVAL;
+		if (!chip->ready)
+			return -EBUSY;
+		if (val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) {
+			ret = smbchg_rome_stop(chip);
+		} else if (val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) {
+			ret = smbchg_rome_start(chip);
+			if (ret)
+				smbchg_rome_stop(chip);
+		} else {
+			return -EINVAL;
+		}
+		power_supply_changed(psy);
+		return ret;
+	}
+
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = smbchg_usb_enable(chip, val->intval);
@@ -1406,6 +1695,9 @@ static int smbchg_set_property(struct power_supply *psy,
 static int smbchg_property_is_writeable(struct power_supply *psy,
 					enum power_supply_property psp)
 {
+	if (psy->desc->charge_behaviours)
+		return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
@@ -1428,7 +1720,9 @@ static enum power_supply_property smbchg_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_USB_TYPE,
-	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT
+	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
+	/* Only exposed on Rome. */
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
 static const struct power_supply_desc smbchg_usb_psy_desc = {
@@ -1439,7 +1733,7 @@ static const struct power_supply_desc smbchg_usb_psy_desc = {
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP),
 	.properties = smbchg_props,
-	.num_properties = ARRAY_SIZE(smbchg_props),
+	.num_properties = ARRAY_SIZE(smbchg_props) - 1,
 	.get_property = smbchg_get_property,
 	.set_property = smbchg_set_property,
 	.property_is_writeable = smbchg_property_is_writeable
@@ -1493,36 +1787,9 @@ static int smbchg_init(struct smbchg_chip *chip)
 	if (ret)
 		return ret;
 
-	/* Set termination current */
-	if (chip->batt_info->charge_term_current_ua != -EINVAL) {
-		ret = smbchg_charging_set_iterm(
-			chip, chip->batt_info->charge_term_current_ua);
-		if (ret < 0) {
-			dev_err(chip->dev,
-				"Failed to set termination current: %pe\n",
-				ERR_PTR(ret));
-			return ret;
-		}
-	}
-
-	/* Set constant charge current limit */
-	ret = smbchg_charging_set_ilim(
-		chip, chip->batt_info->constant_charge_current_max_ua);
-	if (ret < 0) {
-		dev_err(chip->dev,
-			"Failed to set constant charge current limit: %pe\n",
-			ERR_PTR(ret));
+	ret = smbchg_set_battery_limits(chip);
+	if (ret)
 		return ret;
-	}
-
-	/* Set float voltage */
-	ret = smbchg_charging_set_vfloat(
-		chip, chip->batt_info->voltage_max_design_uv);
-	if (ret < 0) {
-		dev_err(chip->dev, "Failed to set float voltage: %pe\n",
-			ERR_PTR(ret));
-		return ret;
-	}
 
 	/* Enable charging */
 	ret = smbchg_charging_enable(chip, true);
@@ -1574,9 +1841,33 @@ static int smbchg_init(struct smbchg_chip *chip)
 	return 0;
 }
 
+static const struct smbchg_irq smbchg_rome_irqs[] = {
+	{ "chg-error", smbchg_rome_fault },
+	{ "chg-prechg-sft", smbchg_rome_fault },
+	{ "chg-complete-chg-sft", smbchg_rome_fault },
+	{ "chg-p2f-thr", smbchg_handle_p2f },
+	{ "chg-taper-thr", smbchg_handle_taper },
+	{ "chg-tcc-thr", smbchg_handle_tcc },
+	{ "batt-hot", smbchg_rome_fault },
+	{ "batt-warm", smbchg_rome_fault },
+	{ "batt-cold", smbchg_rome_fault },
+	{ "batt-cool", smbchg_rome_fault },
+	{ "batt-ov", smbchg_rome_fault },
+	{ "batt-missing", smbchg_rome_fault },
+	{ "batt-term-missing", smbchg_rome_fault },
+	{ "usbin-uv", smbchg_rome_fault },
+	{ "usbin-ov", smbchg_rome_fault },
+	{ "usbin-src-det", smbchg_rome_fault },
+	{ "temp-shutdown", smbchg_handle_temp_shutdown },
+	{ "wdog-timeout", smbchg_rome_fault },
+};
+
 static int smbchg_probe(struct platform_device *pdev)
 {
 	struct smbchg_chip *chip;
+	const struct power_supply_desc *desc = &smbchg_usb_psy_desc;
+	const struct smbchg_irq *irqs = smbchg_irqs;
+	int num_irqs = ARRAY_SIZE(smbchg_irqs);
 	struct regulator_config config = {};
 	struct power_supply_config supply_config = {};
 	int i, irq, ret;
@@ -1605,6 +1896,23 @@ static int smbchg_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&chip->otg_reset_work, smbchg_otg_reset_work);
 	INIT_DELAYED_WORK(&chip->detect_work, smbchg_detect_work);
 
+	chip->data = of_device_get_match_data(chip->dev);
+	chip->rome = chip->data == &smbchg_pmi8950_data && of_machine_is_compatible("sharp,rome");
+	if (chip->rome) {
+		struct power_supply_desc *rome_desc;
+
+		rome_desc = devm_kmemdup(chip->dev, desc, sizeof(*desc), GFP_KERNEL);
+		if (!rome_desc)
+			return -ENOMEM;
+		rome_desc->num_properties = ARRAY_SIZE(smbchg_props);
+		rome_desc->charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+					      BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
+		desc = rome_desc;
+		irqs = smbchg_rome_irqs;
+		num_irqs = ARRAY_SIZE(smbchg_rome_irqs);
+		goto register_supply;
+	}
+
 	/* Initialize OTG regulator */
 	chip->otg_rdesc.id = -1;
 	chip->otg_rdesc.name = "otg-vbus";
@@ -1625,12 +1933,11 @@ static int smbchg_probe(struct platform_device *pdev)
 		return PTR_ERR(chip->otg_reg);
 	}
 
-	chip->data = of_device_get_match_data(chip->dev);
-
+register_supply:
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
 	chip->usb_psy = devm_power_supply_register(
-		chip->dev, &smbchg_usb_psy_desc, &supply_config);
+		chip->dev, desc, &supply_config);
 	if (IS_ERR(chip->usb_psy)) {
 		dev_err(chip->dev, "Failed to register USB power supply: %pe\n",
 			chip->usb_psy);
@@ -1654,6 +1961,15 @@ static int smbchg_probe(struct platform_device *pdev)
 		dev_err(chip->dev,
 			"Battery info missing maximum constant charge current\n");
 		return -EINVAL;
+	}
+
+	if (chip->rome) {
+		ret = smbchg_rome_configure(chip, true);
+		if (ret) {
+			smbchg_usb_enable(chip, false);
+			return dev_err_probe(chip->dev, ret, "Cannot configure charger\n");
+		}
+		goto request_irqs;
 	}
 
 	/* Initialize extcon */
@@ -1681,39 +1997,61 @@ static int smbchg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* Request IRQs */
-	for (i = 0; i < ARRAY_SIZE(smbchg_irqs); ++i) {
+request_irqs:
+	for (i = 0; i < num_irqs; ++i) {
 		/* IRQ unused */
-		if (!smbchg_irqs[i].handler)
+		if (!irqs[i].handler)
 			continue;
 
-		irq = of_irq_get_byname(pdev->dev.of_node, smbchg_irqs[i].name);
+		irq = of_irq_get_byname(pdev->dev.of_node, irqs[i].name);
 		if (irq < 0) {
 			dev_err(chip->dev, "Failed to get %s IRQ: %pe\n",
-				smbchg_irqs[i].name, ERR_PTR(irq));
+				irqs[i].name, ERR_PTR(irq));
 			return irq;
 		}
 
 		ret = devm_request_threaded_irq(chip->dev, irq, NULL,
-						smbchg_irqs[i].handler,
+						irqs[i].handler,
 						IRQF_ONESHOT,
-						smbchg_irqs[i].name, chip);
+						irqs[i].name, chip);
 		if (ret) {
 			dev_err(chip->dev, "failed to request %s IRQ: %pe\n",
-				smbchg_irqs[i].name, ERR_PTR(irq));
+				irqs[i].name, ERR_PTR(irq));
 			return ret;
 		}
 	}
 
 	platform_set_drvdata(pdev, chip);
+	if (chip->rome) {
+		guard(mutex)(&chip->otg_lock);
+		chip->ready = true;
+		dev_info(chip->dev, "Charging inhibited until charge_behaviour is set to auto\n");
+		return 0;
+	}
 
 	schedule_delayed_work(&chip->detect_work, msecs_to_jiffies(2000));
 	return 0;
 }
 
+static void smbchg_shutdown(struct platform_device *pdev)
+{
+	struct smbchg_chip *chip = platform_get_drvdata(pdev);
+
+	if (chip->rome) {
+		guard(mutex)(&chip->otg_lock);
+		smbchg_rome_stop(chip);
+		chip->ready = false;
+	}
+}
+
 static void smbchg_remove(struct platform_device *pdev)
 {
 	struct smbchg_chip *chip = platform_get_drvdata(pdev);
+
+	if (chip->rome) {
+		smbchg_shutdown(pdev);
+		return;
+	}
 
 	disable_delayed_work_sync(&chip->otg_reset_work);
 	disable_delayed_work_sync(&chip->detect_work);
@@ -1731,6 +2069,16 @@ static int smbchg_system_suspend(struct device *dev)
 {
 	struct smbchg_chip *chip = dev_get_drvdata(dev);
 
+	if (chip->rome) {
+		int ret;
+
+		guard(mutex)(&chip->otg_lock);
+
+		ret = smbchg_rome_stop(chip);
+		chip->ready = false;
+		return ret;
+	}
+
 	if (!chip->role_sw)
 		return 0;
 
@@ -1743,6 +2091,12 @@ static int smbchg_system_suspend(struct device *dev)
 static int smbchg_system_resume(struct device *dev)
 {
 	struct smbchg_chip *chip = dev_get_drvdata(dev);
+
+	if (chip->rome) {
+		guard(mutex)(&chip->otg_lock);
+		chip->ready = true;
+		return 0;
+	}
 
 	schedule_delayed_work(&chip->detect_work, msecs_to_jiffies(0));
 
@@ -1764,6 +2118,7 @@ MODULE_DEVICE_TABLE(of, smbchg_id_table);
 static struct platform_driver smbchg_driver = {
 	.probe = smbchg_probe,
 	.remove = smbchg_remove,
+	.shutdown = smbchg_shutdown,
 	.driver = {
 		.name = "qcom-smbchg",
 		.of_match_table = smbchg_id_table,
