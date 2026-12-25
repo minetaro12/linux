@@ -2,6 +2,7 @@
 // Copyright (c) 2020, The Linux Foundation. All rights reserved.
 
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of_irq.h>
@@ -11,6 +12,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
+#include <linux/spinlock.h>
 
 #define REG_PERPH_TYPE                  0x04
 
@@ -97,6 +99,9 @@ struct labibb_regulator {
 	int				sc_count;
 	int				ocp_irq;
 	int				ocp_irq_count;
+	spinlock_t			ocp_irq_lock; /* protects ocp_irq_enabled */
+	bool				ocp_irq_setup;
+	bool				ocp_irq_enabled;
 	ktime_t				ocp_ready;
 	int				fatal_count;
 };
@@ -133,6 +138,30 @@ static int qcom_labibb_ocp_hw_disable(struct regulator_dev *rdev)
 	return regmap_update_bits(rdev->regmap,
 				  vreg->base + REG_LABIBB_INT_EN_CLR,
 				  LABIBB_INT_VREG_OK, 1);
+}
+
+static void qcom_labibb_ocp_irq_disable_nosync(struct labibb_regulator *vreg)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vreg->ocp_irq_lock, flags);
+	if (vreg->ocp_irq_setup && vreg->ocp_irq_enabled) {
+		disable_irq_nosync(vreg->ocp_irq);
+		vreg->ocp_irq_enabled = false;
+	}
+	spin_unlock_irqrestore(&vreg->ocp_irq_lock, flags);
+}
+
+static void qcom_labibb_ocp_irq_enable(struct labibb_regulator *vreg)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vreg->ocp_irq_lock, flags);
+	if (vreg->ocp_irq_setup && !vreg->ocp_irq_enabled) {
+		vreg->ocp_irq_enabled = true;
+		enable_irq(vreg->ocp_irq);
+	}
+	spin_unlock_irqrestore(&vreg->ocp_irq_lock, flags);
 }
 
 /**
@@ -189,6 +218,12 @@ static void qcom_labibb_ocp_recovery_worker(struct work_struct *work)
 			    ocp_recovery_work.work);
 	ops = vreg->rdev->desc->ops;
 
+	if (!ops->is_enabled(vreg->rdev)) {
+		vreg->ocp_irq_count = 0;
+		vreg->fatal_count = 0;
+		return;
+	}
+
 	if (vreg->ocp_irq_count >= LABIBB_MAX_OCP_COUNT) {
 		/*
 		 * If we tried to disable the regulator multiple times but
@@ -208,7 +243,7 @@ static void qcom_labibb_ocp_recovery_worker(struct work_struct *work)
 			vreg->fatal_count++;
 			goto reschedule;
 		}
-		enable_irq(vreg->ocp_irq);
+		vreg->ocp_irq_count = 0;
 		vreg->fatal_count = 0;
 		return;
 	}
@@ -229,7 +264,7 @@ static void qcom_labibb_ocp_recovery_worker(struct work_struct *work)
 
 	/* Everything went fine: reset the OCP count! */
 	vreg->ocp_irq_count = 0;
-	enable_irq(vreg->ocp_irq);
+	qcom_labibb_ocp_irq_enable(vreg);
 	return;
 
 reschedule:
@@ -262,9 +297,11 @@ static irqreturn_t qcom_labibb_ocp_isr(int irq, void *chip)
 	s64 remaining;
 	int ret;
 
-	/* If the regulator is not enabled, this is a fake event */
-	if (!ops->is_enabled(vreg->rdev))
+	/* If the regulator is not enabled, mask the level IRQ to avoid storm */
+	if (!ops->is_enabled(vreg->rdev)) {
+		qcom_labibb_ocp_irq_disable_nosync(vreg);
 		return IRQ_HANDLED;
+	}
 
 	/* If we tried to recover for too many times it's not getting better */
 	if (vreg->ocp_irq_count > LABIBB_MAX_OCP_COUNT)
@@ -298,7 +335,7 @@ static irqreturn_t qcom_labibb_ocp_isr(int irq, void *chip)
 	 * Disable the interrupt temporarily, or it will fire continuously;
 	 * we will re-enable it in the recovery worker function.
 	 */
-	disable_irq_nosync(irq);
+	qcom_labibb_ocp_irq_disable_nosync(vreg);
 
 	/* Warn the user for overcurrent */
 	dev_warn(vreg->dev, "Over-Current interrupt fired!\n");
@@ -380,15 +417,31 @@ static int qcom_labibb_set_ocp(struct regulator_dev *rdev, int lim,
 	if (ret)
 		return ret;
 
-	ret = qcom_labibb_ocp_hw_enable(rdev);
-	if (ret)
-		return ret;
+	bool enabled = regulator_is_enabled_regmap(rdev) > 0;
+
+	if (enabled) {
+		ret = qcom_labibb_ocp_hw_enable(rdev);
+		if (ret)
+			return ret;
+	} else {
+		ret = qcom_labibb_ocp_hw_disable(rdev);
+		if (ret)
+			return ret;
+		irq_flags |= IRQF_NO_AUTOEN;
+	}
 
 	/* The handler can run before devm_regulator_register() returns. */
 	vreg->rdev = rdev;
-	return devm_request_threaded_irq(vreg->dev, vreg->ocp_irq, NULL,
-					 qcom_labibb_ocp_isr, irq_flags,
-					 ocp_irq_name, vreg);
+	vreg->ocp_irq_setup = true;
+	vreg->ocp_irq_enabled = enabled;
+	ret = devm_request_threaded_irq(vreg->dev, vreg->ocp_irq, NULL,
+					qcom_labibb_ocp_isr, irq_flags,
+					ocp_irq_name, vreg);
+	if (ret) {
+		vreg->ocp_irq_setup = false;
+		vreg->ocp_irq_enabled = false;
+	}
+	return ret;
 }
 
 /**
@@ -561,7 +614,7 @@ static irqreturn_t qcom_labibb_sc_isr(int irq, void *chip)
 	 * Disable the interrupt temporarily, or it will fire continuously;
 	 * we will re-enable it in the recovery worker function.
 	 */
-	disable_irq_nosync(irq);
+	qcom_labibb_ocp_irq_disable_nosync(vreg);
 
 	/* Signal out of regulation event to drivers */
 	regulator_notifier_call_chain(vreg->rdev,
@@ -692,14 +745,37 @@ static int qcom_labibb_of_parse_cb(struct device_node *np,
 static int qcom_labibb_enable(struct regulator_dev *rdev)
 {
 	struct labibb_regulator *vreg = rdev_get_drvdata(rdev);
+	int ret;
 
 	WRITE_ONCE(vreg->ocp_ready, ktime_add_us(ktime_get(), rdev->desc->enable_time));
-	return regulator_enable_regmap(rdev);
+	ret = regulator_enable_regmap(rdev);
+	if (ret)
+		return ret;
+
+	if (vreg->ocp_irq_setup) {
+		qcom_labibb_ocp_hw_enable(rdev);
+		qcom_labibb_ocp_irq_enable(vreg);
+	}
+
+	return 0;
+}
+
+static int qcom_labibb_disable(struct regulator_dev *rdev)
+{
+	struct labibb_regulator *vreg = rdev_get_drvdata(rdev);
+
+	if (vreg->ocp_irq_setup) {
+		qcom_labibb_ocp_irq_disable_nosync(vreg);
+		qcom_labibb_ocp_hw_disable(rdev);
+		synchronize_irq(vreg->ocp_irq);
+	}
+
+	return regulator_disable_regmap(rdev);
 }
 
 static const struct regulator_ops qcom_labibb_ops = {
 	.enable			= qcom_labibb_enable,
-	.disable		= regulator_disable_regmap,
+	.disable		= qcom_labibb_disable,
 	.is_enabled		= regulator_is_enabled_regmap,
 	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
 	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
@@ -856,6 +932,7 @@ static int qcom_labibb_regulator_probe(struct platform_device *pdev)
 		irq = of_irq_get_byname(reg_node, "ocp");
 		vreg->ocp_irq = irq;
 		vreg->ocp_irq_count = 0;
+		spin_lock_init(&vreg->ocp_irq_lock);
 		of_node_put(reg_node);
 
 		vreg->regmap = reg_regmap;
