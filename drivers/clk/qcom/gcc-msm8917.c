@@ -138,6 +138,7 @@ static struct clk_alpha_pll gpll3_early = {
 
 static struct clk_alpha_pll_postdiv gpll3 = {
 	.offset = 0x22000,
+	.width = 4,
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_DEFAULT],
 	.clkr.hw.init = &(struct clk_init_data){
 		.name = "gpll3",
@@ -387,6 +388,8 @@ static struct clk_rcg2 blsp2_qup4_i2c_apps_clk_src = {
 
 static const struct freq_tbl ftbl_blsp_spi_apps_clk_src[] = {
 	F(960000, P_XO, 10, 1, 2),
+	F(1720430, P_GPLL0, 15, 1, 31),
+	F(3200000, P_XO, 2, 1, 3),
 	F(4800000, P_XO, 4, 0, 0),
 	F(9600000, P_XO, 2, 0, 0),
 	F(16000000, P_GPLL0, 10, 1, 5),
