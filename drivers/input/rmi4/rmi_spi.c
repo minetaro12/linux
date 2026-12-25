@@ -4,8 +4,11 @@
  * Copyright (c) 2011 Unixphere
  */
 
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/regulator/consumer.h>
 #include <linux/rmi.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
@@ -17,6 +20,12 @@
 #define RMI_PAGE_SELECT_REGISTER	0x00FF
 #define RMI_SPI_PAGE(addr)		(((addr) >> 8) & 0x80)
 #define RMI_SPI_XFER_SIZE_LIMIT		255
+
+#define SY3000_READ_HZ			1720000U
+#define SY3000_WRITE_HZ			3200000U
+#define SY3000_PDT_RETRIES		5
+#define SY3000_PDT_RETRY_MS		200
+#define SY3000_PDT_SETTLE_MS		3
 
 #define BUFFER_SIZE_INCREMENT 32
 
@@ -36,6 +45,7 @@ struct rmi_spi_cmd {
 struct rmi_spi_xport {
 	struct rmi_transport_dev xport;
 	struct spi_device *spi;
+	bool sy3000;
 
 	struct mutex page_mutex;
 	int page;
@@ -62,7 +72,7 @@ static int rmi_spi_manage_pools(struct rmi_spi_xport *rmi_spi, int len)
 	while (buf_size < len)
 		buf_size *= 2;
 
-	if (buf_size > RMI_SPI_XFER_SIZE_LIMIT)
+	if (!rmi_spi->sy3000 && buf_size > RMI_SPI_XFER_SIZE_LIMIT)
 		buf_size = RMI_SPI_XFER_SIZE_LIMIT;
 
 	tmp = rmi_spi->rx_buf;
@@ -122,6 +132,7 @@ static int rmi_spi_xfer(struct rmi_spi_xport *rmi_spi,
 	int len;
 	int cmd_len = 0;
 	int total_tx_len;
+	int rx_offset = 0;
 	int i;
 	u16 addr = cmd->addr;
 
@@ -145,13 +156,19 @@ static int rmi_spi_xfer(struct rmi_spi_xport *rmi_spi,
 	if (len > RMI_SPI_XFER_SIZE_LIMIT)
 		return -EINVAL;
 
+	/* The SY3000 clocks the address and data in a single transfer. */
+	if (rmi_spi->sy3000) {
+		rx_offset = total_tx_len;
+		len = total_tx_len + rx_len;
+	}
+
 	if (rmi_spi->xfer_buf_size < len) {
 		ret = rmi_spi_manage_pools(rmi_spi, len);
 		if (ret < 0)
 			return ret;
 	}
 
-	if (addr == 0)
+	if (addr == 0 && !rmi_spi->sy3000)
 		/*
 		 * SPI needs an address. Use 0x7FF if we want to keep
 		 * reading from the last position of the register pointer.
@@ -182,7 +199,23 @@ static int rmi_spi_xfer(struct rmi_spi_xport *rmi_spi,
 	if (tx_buf)
 		memcpy(&rmi_spi->tx_buf[cmd_len], tx_buf, tx_len);
 
-	if (rmi_spi->tx_xfer_count > 1) {
+	if (rmi_spi->sy3000) {
+		/* Keep CS asserted across the address and all data words. */
+		xfer = rmi_spi->tx_xfers;
+		memset(xfer, 0, sizeof(*xfer));
+		xfer->tx_buf = rmi_spi->tx_buf;
+		if (rx_buf) {
+			memset(rmi_spi->tx_buf + total_tx_len, 0, rx_len);
+			xfer->rx_buf = rmi_spi->rx_buf;
+		}
+		xfer->len = len;
+		xfer->bits_per_word = 8;
+		xfer->speed_hz = min(spi->max_speed_hz,
+				     rx_buf ? SY3000_READ_HZ : SY3000_WRITE_HZ);
+		xfer->word_delay.value = rx_buf ? 36 : 5;
+		xfer->word_delay.unit = SPI_DELAY_UNIT_USECS;
+		spi_message_add_tail(xfer, &msg);
+	} else if (rmi_spi->tx_xfer_count > 1) {
 		for (i = 0; i < total_tx_len; i++) {
 			xfer = &rmi_spi->tx_xfers[i];
 			memset(xfer, 0,	sizeof(struct spi_transfer));
@@ -204,7 +237,7 @@ static int rmi_spi_xfer(struct rmi_spi_xport *rmi_spi,
 		__func__, cmd->op == RMI_SPI_WRITE ? "WRITE" : "READ",
 		total_tx_len, total_tx_len, rmi_spi->tx_buf);
 
-	if (rx_buf) {
+	if (rx_buf && !rmi_spi->sy3000) {
 		if (rmi_spi->rx_xfer_count > 1) {
 			for (i = 0; i < rx_len; i++) {
 				xfer = &rmi_spi->rx_xfers[i];
@@ -226,12 +259,14 @@ static int rmi_spi_xfer(struct rmi_spi_xport *rmi_spi,
 
 	ret = spi_sync(spi, &msg);
 	if (ret < 0) {
-		dev_err(&spi->dev, "spi xfer failed: %d\n", ret);
+		dev_err(&spi->dev, "SPI %s at %#06x failed: %d\n",
+			rx_buf ? "read" : "write", cmd->addr, ret);
 		return ret;
 	}
 
 	if (rx_buf) {
-		memcpy(rx_buf, rmi_spi->rx_buf, rx_len);
+		/* Discard the bytes sampled while sending the address. */
+		memcpy(rx_buf, rmi_spi->rx_buf + rx_offset, rx_len);
 		rmi_dbg(RMI_DEBUG_XPORT, &spi->dev, "%s: (%d) %*ph\n",
 			__func__, rx_len, rx_len, rx_buf);
 	}
@@ -263,10 +298,16 @@ static int rmi_set_page(struct rmi_spi_xport *rmi_spi, u8 page)
 
 	ret = rmi_spi_xfer(rmi_spi, &cmd, &page, 1, NULL, 0);
 
-	if (ret)
+	if (!ret)
 		rmi_spi->page = page;
 
 	return ret;
+}
+
+static u8 rmi_spi_page(struct rmi_spi_xport *rmi_spi, u16 addr)
+{
+	/* SY3000 also selects the full PDT page in the page register. */
+	return rmi_spi->sy3000 ? addr >> 8 : RMI_SPI_PAGE(addr);
 }
 
 static int rmi_spi_write_block(struct rmi_transport_dev *xport, u16 addr,
@@ -275,12 +316,13 @@ static int rmi_spi_write_block(struct rmi_transport_dev *xport, u16 addr,
 	struct rmi_spi_xport *rmi_spi =
 		container_of(xport, struct rmi_spi_xport, xport);
 	struct rmi_spi_cmd cmd;
+	u8 page = rmi_spi_page(rmi_spi, addr);
 	int ret;
 
 	mutex_lock(&rmi_spi->page_mutex);
 
-	if (RMI_SPI_PAGE(addr) != rmi_spi->page) {
-		ret = rmi_set_page(rmi_spi, RMI_SPI_PAGE(addr));
+	if (page != rmi_spi->page) {
+		ret = rmi_set_page(rmi_spi, page);
 		if (ret)
 			goto exit;
 	}
@@ -301,12 +343,15 @@ static int rmi_spi_read_block(struct rmi_transport_dev *xport, u16 addr,
 	struct rmi_spi_xport *rmi_spi =
 		container_of(xport, struct rmi_spi_xport, xport);
 	struct rmi_spi_cmd cmd;
+	u8 page = rmi_spi_page(rmi_spi, addr);
+	u8 *data = buf;
+	int retry;
 	int ret;
 
 	mutex_lock(&rmi_spi->page_mutex);
 
-	if (RMI_SPI_PAGE(addr) != rmi_spi->page) {
-		ret = rmi_set_page(rmi_spi, RMI_SPI_PAGE(addr));
+	if (page != rmi_spi->page) {
+		ret = rmi_set_page(rmi_spi, page);
 		if (ret)
 			goto exit;
 	}
@@ -314,7 +359,33 @@ static int rmi_spi_read_block(struct rmi_transport_dev *xport, u16 addr,
 	cmd.op = RMI_SPI_READ;
 	cmd.addr = addr;
 
-	ret = rmi_spi_xfer(rmi_spi, &cmd, NULL, 0, buf, len);
+	for (retry = 0; ; retry++) {
+		ret = rmi_spi_xfer(rmi_spi, &cmd, NULL, 0, buf, len);
+		if (ret || !rmi_spi->sy3000 || addr != PDT_START_SCAN_LOCATION ||
+		    len != RMI_PDT_ENTRY_SIZE)
+			break;
+
+		/* The first descriptor cannot be the end of the PDT. */
+		if (!RMI4_END_OF_PDT(data[RMI_PDT_ENTRY_SIZE - 1])) {
+			dev_dbg(&rmi_spi->spi->dev, "PDT at %#06x: %6ph\n", addr, buf);
+			break;
+		}
+
+		if (!retry || retry == SY3000_PDT_RETRIES)
+			dev_warn(&rmi_spi->spi->dev,
+				 "Empty PDT at %#06x (attempt %d): %6ph (header %2ph, SCK %u Hz)\n",
+				 addr, retry + 1, buf, rmi_spi->rx_buf,
+				 rmi_spi->tx_xfers[0].effective_speed_hz);
+		if (retry == SY3000_PDT_RETRIES) {
+			ret = -ENODEV;
+			break;
+		}
+		/* Restart the entire scan in case the first write was missed. */
+		msleep(SY3000_PDT_RETRY_MS + SY3000_PDT_SETTLE_MS);
+		ret = rmi_set_page(rmi_spi, 0);
+		if (ret)
+			break;
+	}
 
 exit:
 	mutex_unlock(&rmi_spi->page_mutex);
@@ -349,6 +420,7 @@ static int rmi_spi_of_probe(struct spi_device *spi,
 }
 
 static const struct of_device_id rmi_spi_of_match[] = {
+	{ .compatible = "syna,sy3000" },
 	{ .compatible = "syna,rmi4-spi" },
 	{},
 };
@@ -373,6 +445,7 @@ static int rmi_spi_probe(struct spi_device *spi)
 	struct rmi_spi_xport *rmi_spi;
 	struct rmi_device_platform_data *pdata;
 	struct rmi_device_platform_data *spi_pdata = spi->dev.platform_data;
+	struct gpio_desc *reset;
 	int error;
 
 	if (spi->controller->flags & SPI_CONTROLLER_HALF_DUPLEX)
@@ -385,7 +458,9 @@ static int rmi_spi_probe(struct spi_device *spi)
 
 	pdata = &rmi_spi->xport.pdata;
 
-	if (spi->dev.of_node) {
+	if (of_device_is_compatible(spi->dev.of_node, "syna,sy3000")) {
+		rmi_spi->sy3000 = true;
+	} else if (spi->dev.of_node) {
 		error = rmi_spi_of_probe(spi, pdata);
 		if (error)
 			return error;
@@ -419,6 +494,31 @@ static int rmi_spi_probe(struct spi_device *spi)
 	error = rmi_spi_manage_pools(rmi_spi, RMI_SPI_DEFAULT_XFER_BUF_SIZE);
 	if (error)
 		return error;
+
+	if (of_property_present(spi->dev.of_node, "vdd-supply")) {
+		error = devm_regulator_get_enable(&spi->dev, "vdd");
+		if (error)
+			return dev_err_probe(&spi->dev, error, "Failed to enable VDD\n");
+	}
+
+	reset = devm_gpiod_get_optional(&spi->dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(reset))
+		return dev_err_probe(&spi->dev, PTR_ERR(reset), "Failed to get reset GPIO\n");
+
+	if (reset) {
+		udelay(1);
+		error = gpiod_set_value_cansleep(reset, 0);
+		if (error)
+			return dev_err_probe(&spi->dev, error, "Failed to release reset\n");
+		/*
+		 * Before the IRQ handler is installed, allow for the SY3000's
+		 * 1 ms reset recovery, 100 ms wakeup window and 300 ms startup.
+		 */
+		if (rmi_spi->sy3000)
+			msleep(1 + 100 + 300 + SY3000_PDT_SETTLE_MS);
+		else
+			msleep(290);
+	}
 
 	/*
 	 * Setting the page to zero will (a) make sure the PSR is in a
@@ -505,6 +605,7 @@ static const struct dev_pm_ops rmi_spi_pm = {
 };
 
 static const struct spi_device_id rmi_id[] = {
+	{ "sy3000", 0 },
 	{ "rmi4-spi", 0 },
 	{ }
 };

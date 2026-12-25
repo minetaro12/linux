@@ -12,6 +12,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -40,6 +41,8 @@
 #define SPI_IO_CONTROL			0x0304
 #define SPI_ERROR_FLAGS			0x0308
 #define SPI_ERROR_FLAGS_EN		0x030c
+#define SPI_DEASSERT_WAIT		0x0310
+#define SPI_DEASSERT_WAIT_MAX		63
 
 /* QUP_CONFIG fields */
 #define QUP_CONFIG_SPI_MODE		(1 << 8)
@@ -718,6 +721,22 @@ static int spi_qup_io_prep(struct spi_device *spi, struct spi_transfer *xfer)
 	return 0;
 }
 
+static u32 spi_qup_word_delay(struct spi_transfer *xfer)
+{
+	u32 cycles;
+
+	if (xfer->word_delay.unit == SPI_DELAY_UNIT_SCK) {
+		cycles = xfer->word_delay.value;
+	} else {
+		u32 ns = spi_delay_to_ns(&xfer->word_delay, xfer);
+
+		cycles = div_u64((u64)ns * xfer->effective_speed_hz, NSEC_PER_SEC);
+	}
+
+	/* QUP encodes the wait as a six-bit count of SCK cycles minus one. */
+	return cycles ? min(cycles - 1, SPI_DEASSERT_WAIT_MAX) : 0;
+}
+
 /* prep qup for another spi transaction of specific type */
 static int spi_qup_io_config(struct spi_device *spi, struct spi_transfer *xfer)
 {
@@ -812,6 +831,18 @@ static int spi_qup_io_config(struct spi_device *spi, struct spi_transfer *xfer)
 	else
 		control &= ~SPI_IO_C_CLK_IDLE_HIGH;
 
+	if (!controller->qup_v1) {
+		u32 wait = 0;
+
+		if (xfer->word_delay.value) {
+			/* Keep native CS active during the programmed wait. */
+			control |= SPI_IO_C_MX_CS_MODE;
+			xfer->effective_speed_hz = clk_get_rate(controller->cclk);
+			wait = spi_qup_word_delay(xfer);
+		}
+		writel_relaxed(wait, controller->base + SPI_DEASSERT_WAIT);
+	}
+
 	writel_relaxed(control, controller->base + SPI_IO_CONTROL);
 
 	config = readl_relaxed(controller->base + SPI_CONFIG);
@@ -901,6 +932,12 @@ static int spi_qup_transfer_one(struct spi_controller *host,
 		ret = spi_qup_do_pio(spi, xfer, timeout);
 
 	spi_qup_set_state(controller, QUP_STATE_RESET);
+	if (!controller->qup_v1 && xfer->word_delay.value) {
+		u32 control = readl_relaxed(controller->base + SPI_IO_CONTROL);
+
+		writel_relaxed(control & ~SPI_IO_C_MX_CS_MODE,
+			       controller->base + SPI_IO_CONTROL);
+	}
 	spin_lock_irqsave(&controller->lock, flags);
 	if (!ret)
 		ret = controller->error;
@@ -1013,10 +1050,16 @@ static void spi_qup_set_cs(struct spi_device *spi, bool val)
 	controller = spi_controller_get_devdata(spi->controller);
 	spi_ioc = readl_relaxed(controller->base + SPI_IO_CONTROL);
 	spi_ioc_orig = spi_ioc;
-	if (!val)
+	if (!val) {
 		spi_ioc |= SPI_IO_C_FORCE_CS;
-	else
+	} else {
 		spi_ioc &= ~SPI_IO_C_FORCE_CS;
+		/* spi_setup() deselects the device before its first message. */
+		if (spi->mode & SPI_CPOL)
+			spi_ioc |= SPI_IO_C_CLK_IDLE_HIGH;
+		else
+			spi_ioc &= ~SPI_IO_C_CLK_IDLE_HIGH;
+	}
 
 	if (spi_ioc != spi_ioc_orig)
 		writel_relaxed(spi_ioc, controller->base + SPI_IO_CONTROL);

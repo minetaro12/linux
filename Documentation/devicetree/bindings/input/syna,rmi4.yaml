@@ -18,9 +18,13 @@ description: |
 
 properties:
   compatible:
-    enum:
-      - syna,rmi4-i2c
-      - syna,rmi4-spi
+    oneOf:
+      - enum:
+          - syna,rmi4-i2c
+          - syna,rmi4-spi
+      - items:
+          - const: syna,sy3000
+          - const: syna,rmi4-spi
 
   reg:
     maxItems: 1
@@ -214,7 +218,6 @@ allOf:
         spi-tx-delay-us: false
     else:
       properties:
-        syna,reset-delay-ms: false
         syna,startup-delay-ms: false
 
 examples:
