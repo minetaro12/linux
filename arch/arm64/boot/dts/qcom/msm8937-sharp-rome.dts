@@ -70,6 +70,15 @@
 		};
 	};
 
+	battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <2700000>;
+		charge-term-current-microamp = <100000>;
+		constant-charge-current-max-microamp = <1000000>;
+		voltage-max-design-microvolt = <4350000>;
+		voltage-min-design-microvolt = <3350000>;
+	};
+
 	sd_vcc: regulator-sd-vcc {
 		compatible = "regulator-fixed";
 		regulator-name = "sd-vcc";
@@ -560,9 +569,12 @@
 };
 
 &pmi8950_smbcharger {
-	status = "disabled";
+	monitored-battery = <&battery>;
+	status = "okay";
 };
 
 &pmi8950_fg {
-	status = "disabled";
+	monitored-battery = <&battery>;
+	power-supplies = <&pmi8950_smbcharger>;
+	status = "okay";
 };
