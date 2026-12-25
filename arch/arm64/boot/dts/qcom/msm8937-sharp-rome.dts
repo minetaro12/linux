@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * SHARP Android One S3 (S3-SH, rome_sprout / QE44)
+ *
+ * Minimal mainline DTS for early bring-up. Only the SoC core, PMIC
+ * regulators, USB peripheral, microSD and keys are enabled. eMMC, display,
+ * touch, audio, wireless and modem stay disabled until their phases.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/arm/qcom,ids.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+#include "msm8937.dtsi"
+#include "pm8937.dtsi"
+#include "pmi8950.dtsi"
+#include "msm8937-qdsp6.dtsi"
+
+/ {
+	model = "SHARP Android One S3 (S3-SH)";
+	compatible = "sharp,rome", "qcom,msm8937";
+	chassis-type = "handset";
+
+	qcom,msm-id = <QCOM_ID_MSM8937 0x00>;
+	qcom,board-id = <0x23 0x00>;
+	qcom,pmic-id = <0x10019 0x010011 0x0 0x0>;
+
+	chosen {
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-0 = <&gpio_keys_default>;
+		pinctrl-names = "default";
+
+		key-volume-down {
+			label = "Volume Down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&tlmm 91 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+		};
+	};
+
+	reserved-memory {
+		modem@86800000 {
+			reg = <0x0 0x86800000 0x0 0x5000000>;
+			no-map;
+		};
+
+		adsp@8b800000 {
+			reg = <0x0 0x8b800000 0x0 0x1100000>;
+			no-map;
+		};
+
+		wcnss@8c900000 {
+			reg = <0x0 0x8c900000 0x0 0x700000>;
+			no-map;
+		};
+
+		shrlog@8fd00000 {
+			reg = <0x0 0x8fd00000 0x0 0x100000>;
+			no-map;
+		};
+	};
+
+	sd_vcc: regulator-sd-vcc {
+		compatible = "regulator-fixed";
+		regulator-name = "sd-vcc";
+		regulator-min-microvolt = <2950000>;
+		regulator-max-microvolt = <2950000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sd_power_default>;
+		gpio = <&pm8937_gpios 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		off-on-delay-us = <20000>;
+	};
+
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&pm8937_resin {
+	linux,code = <KEY_VOLUMEUP>;
+	status = "okay";
+};
+
+&pm8937_spmi_regulators {
+	/* PM8937 S5 = VDD_APC supply */
+	pm8937_s5: s5 {
+		regulator-min-microvolt = <1050000>;
+		regulator-max-microvolt = <1350000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&rpm_requests {
+	regulators-0 {
+		compatible = "qcom,rpm-pm8937-regulators";
+
+		vdd_s1-supply = <&vph_pwr>;
+		vdd_s2-supply = <&vph_pwr>;
+		vdd_s3-supply = <&vph_pwr>;
+		vdd_s4-supply = <&vph_pwr>;
+
+		vdd_l1_l19-supply = <&pm8937_s3>;
+		vdd_l2_l23-supply = <&pm8937_s3>;
+		vdd_l3-supply = <&pm8937_s3>;
+		vdd_l4_l5_l6_l7_l16-supply = <&pm8937_s4>;
+		vdd_l8_l11_l12_l17_l22-supply = <&vph_pwr>;
+		vdd_l9_l10_l13_l14_l15_l18-supply = <&vph_pwr>;
+
+		pm8937_s1: s1 {
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1225000>;
+		};
+
+		pm8937_s3: s3 {
+			regulator-min-microvolt = <1300000>;
+			regulator-max-microvolt = <1300000>;
+		};
+
+		pm8937_s4: s4 {
+			regulator-min-microvolt = <2050000>;
+			regulator-max-microvolt = <2050000>;
+		};
+
+		pm8937_l2: l2 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+
+		pm8937_l5: l5 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			/* GPIO7 VIN and TI Type-C; SD I/O uses L12. */
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
+		pm8937_l6: l6 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8937_l7: l7 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8937_l8: l8 {
+			regulator-min-microvolt = <2850000>;
+			regulator-max-microvolt = <2900000>;
+		};
+
+		pm8937_l9: l9 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
+		pm8937_l10: l10 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <3000000>;
+		};
+
+		pm8937_l11: l11 {
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-allow-set-load;
+			regulator-system-load = <200000>;
+		};
+
+		pm8937_l12: l12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		pm8937_l13: l13 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3075000>;
+		};
+
+		pm8937_l14: l14 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
+		pm8937_l15: l15 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
+		pm8937_l16: l16 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8937_l17: l17 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2900000>;
+		};
+
+		pm8937_l19: l19 {
+			regulator-min-microvolt = <1225000>;
+			regulator-max-microvolt = <1350000>;
+		};
+
+		pm8937_l22: l22 {
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
+		pm8937_l23: l23 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+	};
+};
+
+&pm8937_gpios {
+	sd_power_default: sd-power-default-state {
+		pins = "gpio7";
+		function = "normal";
+		power-source = <3>;
+		bias-disable;
+		drive-push-pull;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		output-low;
+	};
+};
+
+&sdc2_default {
+	clk-pins { drive-strength = <8>; };
+	cmd-pins { drive-strength = <8>; };
+	data-pins { drive-strength = <8>; };
+};
+
+&sdhc_1 {
+	status = "disabled";
+};
+
+&sdhc_2 {
+	pinctrl-0 = <&sdc2_default &sdc2_cd_default>;
+	pinctrl-1 = <&sdc2_sleep &sdc2_cd_default>;
+	cd-gpios = <&tlmm 67 GPIO_ACTIVE_HIGH>;
+	vmmc-supply = <&sd_vcc>;
+	vqmmc-supply = <&pm8937_l12>;
+	no-1-8-v;
+	no-mmc;
+	no-sdio;
+	max-frequency = <25000000>;
+	status = "okay";
+};
+
+&sleep_clk {
+	clock-frequency = <32768>;
+};
+
+&tlmm {
+	/* GPIO0-3 and GPIO20-23 are protected/not accessible from APSS. */
+	gpio-reserved-ranges = <0 4>, <20 4>;
+
+	sdc2_cd_default: sdc2-cd-default-state {
+		pins = "gpio67";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	gpio_keys_default: gpio-keys-default-state {
+		pins = "gpio91";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	/*
+	 * The stock TI Type-C controller is enabled through TLMM GPIO131
+	 * (active high). Keep it asserted while waiting for a mainline driver.
+	 */
+	usb-typec-enable-hog {
+		gpio-hog;
+		gpios = <131 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "usb-typec-enable";
+	};
+
+	panel_default: panel-default-state {
+		pins = "gpio95", "gpio132";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&usb {
+	dr_mode = "peripheral";
+	status = "okay";
+};
+
+&usb_hs_phy {
+	vdd-supply = <&pm8937_l2>;
+	vdda1p8-supply = <&pm8937_l7>;
+	vdda3p3-supply = <&pm8937_l13>;
+	status = "okay";
+};
+
+&blsp1_i2c2 {
+	/* TI Type-C controller at 0x67 is configured by the initramfs via i2c-dev. */
+	clock-frequency = <100000>;
+	status = "okay";
+};
+
+&venus {
+	status = "disabled";
+};
+
+&xo_board {
+	clock-frequency = <19200000>;
+};
+
+/* Supplement TSENS v1 uplow IRQs without changing trips or cooling maps. */
+&thermal_zones {
+	aoss-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	mdm-core-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	q6-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	camera-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	cpuss1-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	cpu4-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	cpu5-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	cpu6-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	cpu7-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	cpuss0-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+	gpu-thermal { polling-delay = <1000>; critical-action = "shutdown"; };
+};
+
+&gpu {
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&pm8937_l2>;
+	vddio-supply = <&pm8937_l6>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "sharp,shdisp_andy_qe_video";
+		reg = <0>;
+
+		reset-gpios = <&tlmm 132 GPIO_ACTIVE_LOW>;
+		enable-gpios = <&tlmm 95 GPIO_ACTIVE_HIGH>;
+		lab-supply = <&lab>;
+		ibb-supply = <&ibb>;
+		backlight = <&pmi8950_wled>;
+
+		pinctrl-0 = <&panel_default>;
+		pinctrl-names = "default";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in>;
+};
+
+&mdss_dsi0_phy {
+	vddio-supply = <&pm8937_l6>;
+	status = "okay";
+};
+
+&ibb {
+	regulator-min-microvolt = <4600000>;
+	regulator-max-microvolt = <6000000>;
+	regulator-over-current-protection;
+	regulator-pull-down;
+	regulator-soft-start;
+	qcom,discharge-resistor-kohms = <32>;
+	/* Stock uses 1000 us; mainline binding supports up to 800 us. */
+	qcom,soft-start-us = <800>;
+};
+
+&lab {
+	regulator-min-microvolt = <4600000>;
+	regulator-max-microvolt = <6000000>;
+	regulator-over-current-protection;
+	regulator-pull-down;
+	regulator-soft-start;
+	qcom,soft-start-us = <800>;
+};
+
+&pmi8950_wled {
+	/* Stock fs-curr-ua 22500, ovp 29500 mV, 800 kHz, strings 0/1. */
+	qcom,current-limit-microamp = <22500>;
+	qcom,ovp-millivolt = <29500>;
+	qcom,switching-freq = <800>;
+	/* Stock nominal 980 mA is not in the mainline table; 970 mA is closest. */
+	qcom,current-boost-limit = <970>;
+	qcom,enabled-strings = <0 1>;
+	qcom,external-pfet;
+	/* Keep backlight off until userspace sets brightness during bring-up. */
+	default-brightness = <0>;
+	max-brightness = <3826>;
+	status = "okay";
+};
+
+&pmi8950_smbcharger {
+	status = "disabled";
+};
+
+&pmi8950_fg {
+	status = "disabled";
+};

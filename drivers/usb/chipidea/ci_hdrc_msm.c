@@ -13,6 +13,7 @@
 #include <linux/reset-controller.h>
 #include <linux/extcon.h>
 #include <linux/of.h>
+#include <linux/usb/otg.h>
 
 #include "ci.h"
 
@@ -114,7 +115,8 @@ static int ci_hdrc_msm_notify_event(struct ci_hdrc *ci, unsigned event)
 			hw_write_id_reg(ci, HS_PHY_GENCONFIG_2,
 					HS_PHY_ULPI_TX_PKT_EN_CLR_FIX, 0);
 
-		if (!IS_ERR(ci->platdata->vbus_extcon.edev) || ci->role_switch) {
+		if (!IS_ERR(ci->platdata->vbus_extcon.edev) || ci->role_switch ||
+		    (ci->platdata->flags & CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS)) {
 			hw_write_id_reg(ci, HS_PHY_GENCONFIG_2,
 					HS_PHY_SESS_VLD_CTRL_EN,
 					HS_PHY_SESS_VLD_CTRL_EN);
@@ -190,6 +192,10 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
 	ci->pdata.flags	= CI_HDRC_REGS_SHARED | CI_HDRC_DISABLE_STREAMING |
 			  CI_HDRC_OVERRIDE_AHB_BURST |
 			  CI_HDRC_OVERRIDE_PHY_CONTROL;
+	if (usb_get_dr_mode(&pdev->dev) == USB_DR_MODE_PERIPHERAL &&
+	    !of_property_present(pdev->dev.of_node, "extcon"))
+		ci->pdata.flags |= CI_HDRC_DUAL_ROLE_NOT_OTG |
+				   CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS;
 	ci->pdata.notify_event = ci_hdrc_msm_notify_event;
 
 	reset = devm_reset_control_get(&pdev->dev, "core");

@@ -26,7 +26,11 @@ static void mdp5_irq_error_handler(struct mdp_irq *irq, uint32_t irqstatus)
 	static DEFINE_RATELIMIT_STATE(rs, 5*HZ, 1);
 	extern bool dumpstate;
 
-	DRM_ERROR_RATELIMITED("errors: %08x\n", irqstatus);
+	DRM_ERROR_RATELIMITED("errors: %08x%s%s%s%s\n", irqstatus,
+		(irqstatus & MDP5_IRQ_INTF0_UNDER_RUN) ? " INTF0_UNDER_RUN" : "",
+		(irqstatus & MDP5_IRQ_INTF1_UNDER_RUN) ? " INTF1_UNDER_RUN" : "",
+		(irqstatus & MDP5_IRQ_INTF2_UNDER_RUN) ? " INTF2_UNDER_RUN" : "",
+		(irqstatus & MDP5_IRQ_INTF3_UNDER_RUN) ? " INTF3_UNDER_RUN" : "");
 
 	if (dumpstate && __ratelimit(&rs)) {
 		struct drm_printer p = drm_info_printer(mdp5_kms->dev->dev);

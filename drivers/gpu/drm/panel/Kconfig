@@ -1047,6 +1047,17 @@ config DRM_PANEL_SHARP_LS043T1LE01
 	  Say Y here if you want to enable support for Sharp LS043T1LE01 qHD
 	  (540x960) DSI panel as found on the Qualcomm APQ8074 Dragonboard
 
+config DRM_PANEL_SHARP_ANDY_QE
+	tristate "Sharp ANDY QE 1080x1920 video mode DSI panel"
+	depends on GPIOLIB && OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here to enable support for the Sharp ANDY QE 1080x1920
+	  4-lane video mode DSI panel used in the SHARP Android One S3
+	  (S3-SH / QE44). The panel is powered by PMI8950 LAB/IBB rails
+	  and a GPIO-controlled VDDIO supply.
+
 config DRM_PANEL_SHARP_LS060T1SX01
 	tristate "Sharp LS060T1SX01 FullHD video mode panel"
 	depends on OF

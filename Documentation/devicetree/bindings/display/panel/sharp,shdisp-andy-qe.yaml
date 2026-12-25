@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/sharp,shdisp-andy-qe.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Sharp ANDY QE 1080x1920 video mode DSI panel
+
+maintainers:
+  - S3-SH mainline port <noreply@example.invalid>
+
+description: |
+  Sharp ANDY QE 1080x1920 4-lane DSI video mode panel found in the
+  SHARP Android One S3 (S3-SH / QE44). It is powered by the PMI8950
+  LAB and IBB supplies, has an active-low reset GPIO and a separate
+  active-high VDDIO enable GPIO.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: sharp,shdisp_andy_qe_video
+
+  reg:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+
+  enable-gpios:
+    maxItems: 1
+    description: Panel VDDIO supply enable (active high on S3-SH).
+
+  lab-supply:
+    description: PMI8950 LAB positive boost supply (5.4 V init on S3-SH).
+
+  ibb-supply:
+    description: PMI8950 IBB negative boost supply (5.4 V init on S3-SH).
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+  - enable-gpios
+  - lab-supply
+  - ibb-supply
+  - backlight
+  - port
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    panel@0 {
+        compatible = "sharp,shdisp_andy_qe_video";
+        reg = <0>;
+
+        reset-gpios = <&tlmm 132 GPIO_ACTIVE_LOW>;
+        enable-gpios = <&tlmm 95 GPIO_ACTIVE_HIGH>;
+        lab-supply = <&lab>;
+        ibb-supply = <&ibb>;
+        backlight = <&pmi8950_wled>;
+
+        port {
+            panel_in: endpoint {
+                remote-endpoint = <&mdss_dsi0_out>;
+            };
+        };
+    };
+...
