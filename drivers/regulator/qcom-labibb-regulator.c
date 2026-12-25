@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2020, The Linux Foundation. All rights reserved.
 
+#include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of_irq.h>
 #include <linux/of.h>
@@ -95,6 +97,7 @@ struct labibb_regulator {
 	int				sc_count;
 	int				ocp_irq;
 	int				ocp_irq_count;
+	ktime_t				ocp_ready;
 	int				fatal_count;
 };
 
@@ -224,9 +227,9 @@ static void qcom_labibb_ocp_recovery_worker(struct work_struct *work)
 		goto reschedule;
 	}
 
-	enable_irq(vreg->ocp_irq);
 	/* Everything went fine: reset the OCP count! */
 	vreg->ocp_irq_count = 0;
+	enable_irq(vreg->ocp_irq);
 	return;
 
 reschedule:
@@ -256,6 +259,7 @@ static irqreturn_t qcom_labibb_ocp_isr(int irq, void *chip)
 {
 	struct labibb_regulator *vreg = chip;
 	const struct regulator_ops *ops = vreg->rdev->desc->ops;
+	s64 remaining;
 	int ret;
 
 	/* If the regulator is not enabled, this is a fake event */
@@ -267,6 +271,17 @@ static irqreturn_t qcom_labibb_ocp_isr(int irq, void *chip)
 		return IRQ_NONE;
 
 	/*
+	 * ENABLE_CTL can already be set while the output is still ramping.
+	 * Only defer the VREG_OK check within the specified startup interval.
+	 */
+	remaining = ktime_us_delta(READ_ONCE(vreg->ocp_ready), ktime_get());
+	if (remaining > 0 && remaining <= vreg->desc.enable_time) {
+		fsleep(remaining);
+		if (!ops->is_enabled(vreg->rdev))
+			return IRQ_HANDLED;
+	}
+
+	/*
 	 * If we (unlikely) can't read this register, to prevent hardware
 	 * damage at all costs, we assume that the overcurrent event was
 	 * real; Moreover, if the status register is not signaling OCP,
@@ -275,7 +290,7 @@ static irqreturn_t qcom_labibb_ocp_isr(int irq, void *chip)
 	ret = qcom_labibb_check_ocp_status(vreg);
 	if (ret == 0) {
 		vreg->ocp_irq_count = 0;
-		goto end;
+		return IRQ_HANDLED;
 	}
 	vreg->ocp_irq_count++;
 
@@ -369,6 +384,8 @@ static int qcom_labibb_set_ocp(struct regulator_dev *rdev, int lim,
 	if (ret)
 		return ret;
 
+	/* The handler can run before devm_regulator_register() returns. */
+	vreg->rdev = rdev;
 	return devm_request_threaded_irq(vreg->dev, vreg->ocp_irq, NULL,
 					 qcom_labibb_ocp_isr, irq_flags,
 					 ocp_irq_name, vreg);
@@ -672,8 +689,16 @@ static int qcom_labibb_of_parse_cb(struct device_node *np,
 	return 0;
 }
 
+static int qcom_labibb_enable(struct regulator_dev *rdev)
+{
+	struct labibb_regulator *vreg = rdev_get_drvdata(rdev);
+
+	WRITE_ONCE(vreg->ocp_ready, ktime_add_us(ktime_get(), rdev->desc->enable_time));
+	return regulator_enable_regmap(rdev);
+}
+
 static const struct regulator_ops qcom_labibb_ops = {
-	.enable			= regulator_enable_regmap,
+	.enable			= qcom_labibb_enable,
 	.disable		= regulator_disable_regmap,
 	.is_enabled		= regulator_is_enabled_regmap,
 	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
